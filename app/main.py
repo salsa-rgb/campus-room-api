@@ -19,6 +19,8 @@ rooms_db = [
      "capacity": 35, "status": "AVAILABLE"},
     {"room_code": "R-SIDANG-A", "room_name": "Ruang Sidang Tugas Akhir",
      "capacity": 20, "status": "BOOKED"},
+    {"room_code": "LAB-AI-03", "room_name": "Laboratorium Kecerdasan Buatan",
+     "capacity": 30, "status": "AVAILABLE"},
 ]
 bookings_db = []
 
