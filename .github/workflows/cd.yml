@@ -63,7 +63,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
   # ===================================================================
-  # STAGE 2: DEPLOY KE CLOUD VM (HEALTH-GATED SWAP + AUTO-ROLLBACK)
+  # STAGE 2: DEPLOY KE CLOUD VM (NGINX UPSTREAM SWAP + AUTO-ROLLBACK)
   # ===================================================================
   deploy-to-cloud-vm:
     name: Deploy to Cloud VM (Health-Gated Swap)
@@ -113,60 +113,77 @@ jobs:
 
           ssh campus-vm bash -s -- "$IMAGE_URI" "$VERSION" "$SIMULATE" <<'REMOTE'
           IMAGE="$1"; VERSION="$2"; SIMULATE="$3"
-          CAND=campus-room-candidate
-          PROD=campus-room-prod
+          CONF=/etc/nginx/conf.d/upstream.conf
+          BACKUP="$HOME/upstream.conf.bak"
+
+          ACTIVE=$(grep -oE '127\.0\.0\.1:[0-9]+' "$CONF" | cut -d: -f2)
+          echo "[INFO] Upstream Nginx aktif saat ini: port $ACTIVE"
+          if [ "$ACTIVE" = "8081" ]; then NEWPORT=8082; else NEWPORT=8081; fi
+          if [ "$ACTIVE" = "8080" ]; then OLD_NAME=campus-room-prod; else OLD_NAME="campus-room-$ACTIVE"; fi
+          NEW_NAME="campus-room-$NEWPORT"
 
           echo "[DEPLOY] Menarik image: $IMAGE"
           docker pull "$IMAGE" || { echo "[ERROR] docker pull gagal (pastikan paket GHCR berstatus Public)"; exit 1; }
 
-          PREV_IMAGE=$(docker inspect -f '{{.Config.Image}}' "$PROD" 2>/dev/null || true)
-
-          docker rm -f "$CAND" >/dev/null 2>&1 || true
-          docker run -d --name "$CAND" -p 8081:8080 \
+          docker rm -f "$NEW_NAME" >/dev/null 2>&1 || true
+          docker run -d --name "$NEW_NAME" --restart unless-stopped -p 127.0.0.1:$NEWPORT:8080 \
             -e APP_VERSION="$VERSION" -e DEPLOYED_BY="Salsa-UNDIKNAS" \
             -e SIMULATE_BROKEN_RELEASE="$SIMULATE" "$IMAGE" >/dev/null
 
           code=000
           for i in $(seq 1 15); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8081/healthz)
-            echo "[HEALTHCHECK] kandidat port 8081, percobaan $i -> HTTP $code"
+            code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$NEWPORT/healthz")
+            echo "[HEALTHCHECK] kandidat port $NEWPORT, percobaan $i -> HTTP $code"
             [ "$code" = "200" ] && break
             sleep 2
           done
 
           if [ "$code" != "200" ]; then
             echo "[AUTO-ROLLBACK TRIGGERED] Kandidat baru gagal healthcheck (HTTP $code)!"
-            docker logs --tail 20 "$CAND"
-            docker rm -f "$CAND" >/dev/null
+            docker logs --tail 20 "$NEW_NAME"
+            docker rm -f "$NEW_NAME" >/dev/null
             echo "[ROLLBACK] Kontainer produksi lama tetap berjalan:"
-            docker ps --filter "name=$PROD" --format '{{.Names}} | {{.Image}} | {{.Status}}'
+            docker ps --filter "name=$OLD_NAME" --format '{{.Names}} | {{.Image}} | {{.Status}}'
             exit 1
           fi
 
-          echo "[SWAP] Kandidat sehat. Mengganti kontainer produksi di port 8080."
-          docker rm -f "$CAND" >/dev/null
-          docker rm -f "$PROD" >/dev/null 2>&1 || true
-          docker run -d --name "$PROD" --restart unless-stopped -p 8080:8080 \
-            -e APP_VERSION="$VERSION" -e DEPLOYED_BY="Salsa-UNDIKNAS" "$IMAGE" >/dev/null
+          echo "[SWAP] Kandidat sehat. Mengalihkan upstream Nginx ke port $NEWPORT."
+          cp "$CONF" "$BACKUP"
+          printf 'upstream campus_backend {\n    server 127.0.0.1:%s;\n}\n' "$NEWPORT" > "$CONF"
+          if ! sudo -n /usr/sbin/nginx -t; then
+            echo "[ROLLBACK] Konfigurasi Nginx tidak valid, memulihkan upstream lama."
+            cp "$BACKUP" "$CONF"
+            docker rm -f "$NEW_NAME" >/dev/null
+            exit 1
+          fi
+          sudo -n /usr/sbin/nginx -s reload
+          echo "[NGINX] nginx -s reload berhasil (tanpa memutus koneksi)."
+          cat "$CONF"
 
           code=000
           for i in $(seq 1 15); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/healthz)
-            echo "[VERIFY] produksi port 8080, percobaan $i -> HTTP $code"
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1/healthz)
+            echo "[VERIFY] lewat Nginx port 80, percobaan $i -> HTTP $code"
             [ "$code" = "200" ] && break
             sleep 2
           done
 
           if [ "$code" != "200" ]; then
-            echo "[ERROR] Produksi gagal setelah swap (HTTP $code)."
-            if [ -n "$PREV_IMAGE" ]; then
-              echo "[ROLLBACK] Memulihkan image sebelumnya: $PREV_IMAGE"
-              docker rm -f "$PROD" >/dev/null 2>&1 || true
-              docker run -d --name "$PROD" --restart unless-stopped -p 8080:8080 "$PREV_IMAGE" >/dev/null
-            fi
+            echo "[ROLLBACK] Verifikasi via Nginx gagal (HTTP $code), memulihkan upstream lama."
+            cp "$BACKUP" "$CONF"
+            sudo -n /usr/sbin/nginx -s reload
+            docker rm -f "$NEW_NAME" >/dev/null
             exit 1
           fi
 
-          echo "[SUCCESS] Deployment selesai, versi $VERSION melayani HTTP 200."
-          docker ps --filter "name=$PROD" --format '{{.Names}} | {{.Image}} | {{.Status}}'
+          echo "[CLEANUP] Mematikan kontainer lama: $OLD_NAME"
+          docker rm -f "$OLD_NAME" >/dev/null 2>&1 || true
+
+          echo "[PRUNE] Membersihkan image lama yang tidak terpakai"
+          docker image prune -af --filter "until=24h"
+          echo "[IMAGES] Daftar image di server target:"
+          docker images
+
+          echo "[SUCCESS] Deployment selesai, versi $VERSION melayani HTTP 200 lewat Nginx (port $NEWPORT)."
+          docker ps --filter "name=campus-room" --format '{{.Names}} | {{.Image}} | {{.Status}}'
           REMOTE
